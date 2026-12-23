@@ -5,6 +5,8 @@
 
 use std::path::{Path, PathBuf};
 
+use anyhow::{Context, Result};
+
 fn local_app_data() -> PathBuf {
     std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir)
 }
@@ -119,6 +121,34 @@ pub fn unused_name(dir: &Path, stem: &str, ext: &str) -> PathBuf {
 /// 2026-11-20). CasaPic's one rule for every new file whose name is taken.
 pub fn numbered_name(dir: &Path, stem: &str, ext: &str) -> PathBuf {
     (1..).map(|n| dir.join(format!("{stem}-{n:03}.{ext}"))).find(|p| !p.exists()).expect("a free name")
+}
+
+/// Whether `name` is the plain name of a file directly inside a folder.
+pub fn is_plain_name(name: &str) -> bool {
+    use std::path::Component;
+    let mut parts = Path::new(name).components();
+    !name.contains(['/', '\\', ':']) && matches!((parts.next(), parts.next()), (Some(Component::Normal(_)), None))
+}
+
+/// Writes a new file under a free name (`stem.ext`, `stem-001.ext`, ...) and returns its path.
+/// The name is taken in the same step that finds it free, so two exports running side by side
+/// never get the same one, and nothing that exists is ever replaced.
+pub fn write_unused(dir: &Path, stem: &str, ext: &str, bytes: &[u8]) -> Result<PathBuf> {
+    use std::io::Write;
+    loop {
+        let dest = unused_name(dir, stem, ext);
+        let mut file = match std::fs::OpenOptions::new().write(true).create_new(true).open(&dest) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && dest.symlink_metadata().is_ok_and(|m| !m.is_symlink()) => continue,
+            Err(e) => return Err(e).with_context(|| format!("create {}", dest.display())),
+        };
+        if let Err(e) = file.write_all(bytes) {
+            drop(file);
+            let _ = std::fs::remove_file(&dest);
+            return Err(e).with_context(|| format!("write {}", dest.display()));
+        }
+        return Ok(dest);
+    }
 }
 
 /// Default export folder, like Picasa's "Pictures\Picasa\Exports". When a development or

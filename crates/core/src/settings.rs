@@ -80,6 +80,9 @@ pub struct Settings {
     /// CasaPic's list of albums (as Picasa keeps its own); each folder holding a member also
     /// carries a copy in its `.casapic.ini`, so albums travel with the photos
     pub albums: Vec<crate::albums::Album>,
+    /// the settings file is there but could not be read or set aside: it is not written over
+    #[serde(skip)]
+    pub locked_out: bool,
 }
 
 
@@ -101,7 +104,25 @@ impl Settings {
     /// Reads the settings. On the very first launch (no file yet), the library is the Pictures
     /// folder, or the folders named by CASAPIC_ROOTS for development and tests.
     pub fn load() -> Settings {
-        let mut s: Settings = std::fs::read_to_string(file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        Settings::load_from(&file())
+    }
+
+    /// A damaged file is copied to `settings-damaged-<seconds>.json` before anything replaces it,
+    /// and Pictures is not added on its own: the Folder Manager opens and asks.
+    fn load_from(f: &Path) -> Settings {
+        let read = std::fs::read(f);
+        let mut s = match &read {
+            Ok(bytes) => match serde_json::from_slice::<Settings>(bytes) {
+                Ok(s) => s,
+                Err(_) => {
+                    let secs = std::time::UNIX_EPOCH.elapsed().map(|d| d.as_secs()).unwrap_or(0);
+                    let aside = f.with_file_name(format!("settings-damaged-{secs}.json"));
+                    return Settings { locked_out: std::fs::write(aside, bytes).is_err(), ..Default::default() };
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Settings::default(),
+            Err(_) => return Settings { locked_out: true, ..Default::default() },
+        };
         if s.folders.is_empty() && !s.folders_confirmed {
             s.folders = crate::paths::roots().into_iter().map(|path| Rule { path, scan: Scan::Always }).collect();
         }
@@ -110,6 +131,9 @@ impl Settings {
 
     pub fn save(&self) -> Result<()> {
         let f = file();
+        if self.locked_out {
+            anyhow::bail!("{} could not be read when CasaPic started, so it is not replaced. Close other programs that use it and start CasaPic again.", f.display());
+        }
         if let Some(d) = f.parent() {
             std::fs::create_dir_all(d)?;
         }
@@ -153,12 +177,12 @@ impl Settings {
 
     /// After a folder was renamed or moved on disk: marks on it or below it follow it.
     pub fn folder_moved(&mut self, from: &Path, to: &Path) {
-        let (f, t) = (key(from), to.to_string_lossy().trim_end_matches(['\\', '/']).to_string());
+        let (f, depth) = (key(from), from.components().count());
         for r in &mut self.folders {
             let k = key(&r.path);
             if k == f || k.starts_with(&format!("{f}\\")) {
-                let rest = &r.path.to_string_lossy().trim_end_matches(['\\', '/']).to_string()[f.len()..];
-                r.path = PathBuf::from(format!("{t}{rest}"));
+                // by folder names, not by length: small and capital letters can differ in length
+                r.path = to.components().chain(r.path.components().skip(depth)).collect();
             }
         }
         self.folders.sort_by_key(|r| key(&r.path));

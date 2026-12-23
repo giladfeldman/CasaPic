@@ -78,13 +78,25 @@ fn scan_tree(db: &Db, root: &Path, include: impl Fn(&Path) -> bool) -> Result<(S
     let mut stats = ScanStats::default();
     let mut changed_ids = Vec::new();
     let mut seen = Vec::new();
+    let mut unread: Vec<PathBuf> = Vec::new();
+    let mut unsure = false;
     let dirs: Vec<PathBuf> = walkdir::WalkDir::new(root)
         .follow_links(false)
         .into_iter()
         .filter_entry(|e| {
             !e.file_type().is_dir() || e.depth() == 0 || (!skip_dir(&e.file_name().to_string_lossy()) && include(e.path()))
         })
-        .filter_map(|e| e.ok())
+        .filter_map(|e| match e {
+            Ok(e) => Some(e),
+            Err(e) if e.io_error().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) => None,
+            Err(e) => {
+                match e.path() {
+                    Some(p) => unread.push(p.to_path_buf()),
+                    None => unsure = true,
+                }
+                None
+            }
+        })
         .filter(|e| e.file_type().is_dir())
         .map(|e| e.into_path())
         .collect();
@@ -98,7 +110,10 @@ fn scan_tree(db: &Db, root: &Path, include: impl Fn(&Path) -> bool) -> Result<(S
             seen.push(dir.to_string_lossy().to_string());
         }
     }
-    stats.folders_removed = db.remove_folders_not_in(&root_s, &seen)?;
+    // a folder that could not be opened hides the ones below it; they are not gone
+    if !unsure {
+        stats.folders_removed = db.remove_folders_not_in(&root_s, &seen, &unread)?;
+    }
     stats.ms = t.elapsed().as_millis();
     Ok((stats, changed_ids))
 }
@@ -108,7 +123,17 @@ fn scan_tree(db: &Db, root: &Path, include: impl Fn(&Path) -> bool) -> Result<(S
 pub fn scan_folder(db: &Db, dir: &Path, root: &str) -> Result<Option<(usize, Vec<i64>)>> {
     let path_s = dir.to_string_lossy().to_string();
     let mut files: Vec<(String, i64, i64)> = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(dir) {
+    let listing = std::fs::read_dir(dir);
+    let sidecar = crate::sidecar::read_checked(dir);
+    // a folder or its notes that cannot be read right now keep what the index has
+    let gone = listing.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    if ((listing.is_err() && !gone) || sidecar.is_err())
+        && let Some(fid) = db.folder_id(&path_s)?
+    {
+        return Ok(Some((db.folder_index(fid)?.len(), Vec::new())));
+    }
+    let sidecar = sidecar.unwrap_or_default();
+    if let Ok(rd) = listing {
         for e in rd.flatten() {
             let p = e.path();
             let Ok(md) = e.metadata() else { continue };
@@ -152,7 +177,6 @@ pub fn scan_folder(db: &Db, dir: &Path, root: &str) -> Result<Option<(usize, Vec
         })
         .collect();
     let present: Vec<String> = files.iter().map(|f| f.0.clone()).collect();
-    let sidecar = crate::sidecar::read(dir);
     let name = dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path_s.clone());
     let (_, ids) = db.apply_folder_scan(&path_s, &name, root, &present, &changed, &sidecar)?;
     Ok(Some((files.len(), ids)))

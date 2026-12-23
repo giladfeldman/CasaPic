@@ -35,6 +35,8 @@ pub fn blur(img: &Img, sigma: f32) -> Img {
     if sigma < 0.2 {
         return img.clone();
     }
+    // wider than the picture changes nothing more, and its cost has no limit
+    let sigma = sigma.min(img.w.max(img.h) as f32);
     let h = blur_rows(&img.px, img.w, sigma);
     let t = transpose(&h, img.w, img.h);
     let v = blur_rows(&t, img.h, sigma);

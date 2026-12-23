@@ -95,6 +95,15 @@ pub fn format(secs: i64) -> String {
     format!("{y:04}:{m:02}:{d:02} {:02}:{:02}:{:02}", rem / 3600, rem / 60 % 60, rem % 60)
 }
 
+/// `format` for writing into a photo, which has room for the years 0 to 9999 only.
+fn checked_format(secs: i64) -> Result<String> {
+    let s = format(secs);
+    if s.len() != DATE_LEN || s.starts_with('-') {
+        bail!("a photo's date has to be in the years 0 to 9999");
+    }
+    Ok(s)
+}
+
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = if y >= 0 { y } else { y - 399 } / 400;
@@ -305,15 +314,16 @@ pub fn rewrite(file: &[u8], change: Change, fallback: i64) -> Result<Option<Vec<
             Change::Set(t) => t,
         };
         if let Some((seg, end)) = exif_segment(file) {
-            return add_date(file, seg, end, &format(when)).map(Some);
+            return add_date(file, seg, end, &checked_format(when)?).map(Some);
         }
         let mut rest = &file[2..];
         if rest.len() > 4 && rest[0] == 0xFF && rest[1] == 0xE0 {
             let len = u16::from_be_bytes([rest[2], rest[3]]) as usize;
-            rest = &rest[2 + len..];
+            let Some(after) = rest.get(2 + len..) else { bail!("the photo file is damaged (it ends too early)") };
+            rest = after;
         }
         let mut o = vec![0xFF, 0xD8];
-        o.extend_from_slice(&minimal_exif(&format(when)));
+        o.extend_from_slice(&minimal_exif(&checked_format(when)?));
         o.extend_from_slice(rest);
         return Ok(Some(o));
     }
@@ -323,7 +333,7 @@ pub fn rewrite(file: &[u8], change: Change, fallback: i64) -> Result<Option<Vec<
             Change::Shift(s) => old + s,
             Change::Set(t) => t,
         };
-        out[at..at + DATE_LEN].copy_from_slice(format(new).as_bytes());
+        out[at..at + DATE_LEN].copy_from_slice(checked_format(new)?.as_bytes());
     }
     Ok((out != file).then_some(out))
 }

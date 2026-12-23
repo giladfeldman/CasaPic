@@ -99,16 +99,38 @@ pub fn render(entries: &HashMap<String, Entry>) -> String {
     s
 }
 
+/// The folder's entries for display; none when they cannot be read. Anything that writes them
+/// back uses `read_checked`.
 pub fn read(folder: &Path) -> HashMap<String, Entry> {
-    match std::fs::read_to_string(path_for(folder)) {
-        Ok(t) => parse(&t),
-        Err(_) => HashMap::new(),
+    read_checked(folder).unwrap_or_default()
+}
+
+/// The folder's entries. No file means no entries; a file that is there but cannot be read
+/// (held by another program, damaged) is an error, never an empty list.
+pub fn read_checked(folder: &Path) -> Result<HashMap<String, Entry>> {
+    let path = path_for(folder);
+    let mut wait = 25;
+    loop {
+        match std::fs::read_to_string(&path) {
+            Ok(t) => return Ok(parse(&t)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
+            // 32, 33 = another program holds the file for a moment
+            Err(e) if matches!(e.raw_os_error(), Some(32) | Some(33)) && wait <= 400 => {
+                std::thread::sleep(std::time::Duration::from_millis(wait));
+                wait *= 2;
+            }
+            Err(e) => return Err(e).with_context(|| format!("{} cannot be read, so nothing was changed", path.display())),
+        }
     }
 }
 
+/// One rewrite at a time, so two changes at once do not undo each other.
+static REWRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Updates one photo's entry and rewrites the folder's sidecar (or deletes it when empty).
 pub fn update(folder: &Path, file_name: &str, f: impl FnOnce(&mut Entry)) -> Result<Entry> {
-    let mut all = read(folder);
+    let _one = REWRITE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all = read_checked(folder)?;
     let mut e = all.remove(file_name).unwrap_or_default();
     f(&mut e);
     if !e.is_empty() {
@@ -120,7 +142,8 @@ pub fn update(folder: &Path, file_name: &str, f: impl FnOnce(&mut Entry)) -> Res
 
 /// Changes any number of entries (photos, the folder, album sections) in one rewrite.
 pub fn update_all(folder: &Path, f: impl FnOnce(&mut HashMap<String, Entry>)) -> Result<()> {
-    let mut all = read(folder);
+    let _one = REWRITE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all = read_checked(folder)?;
     f(&mut all);
     all.retain(|_, e| !e.is_empty());
     write(folder, &all)

@@ -29,6 +29,20 @@ pub fn free_name(dir: &Path, file_name: &str) -> String {
     if ext.is_empty() { name.trim_end_matches('.').to_string() } else { name }
 }
 
+/// `free_name` for a photo: also free among the kept originals, where a photo deleted outside
+/// CasaPic can have left one behind.
+fn free_photo_name(dir: &Path, file_name: &str) -> String {
+    let free = |n: &String| !dir.join(n).exists() && !backup_of(dir, n).exists();
+    let first = free_name(dir, file_name);
+    if free(&first) {
+        return first;
+    }
+    let p = Path::new(file_name);
+    let stem = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let ext = p.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    (1..).map(|n| format!("{stem}-{n:03}{ext}")).find(free).expect("a free name")
+}
+
 /// Checks a name typed by the user for a file or folder (no path, nothing Windows refuses).
 pub fn check_name(name: &str) -> Result<()> {
     let n = name.trim();
@@ -62,40 +76,82 @@ fn place(src: &Path, dst: &Path, keep_source: bool) -> Result<()> {
 }
 
 /// Moves (or copies) a photo with its sidecar entry and saved original to `to_dir/to_name`.
-/// The caller makes sure `to_name` is free.
+/// The caller makes sure `to_name` is free. When a step fails, the steps before it are undone:
+/// the photo, its original and its entry are then all where they were.
 fn carry(from_dir: &Path, name: &str, to_dir: &Path, to_name: &str, keep_source: bool) -> Result<()> {
-    let src = from_dir.join(name);
-    let dst = to_dir.join(to_name);
-    if dst.exists() {
-        bail!("{} already exists", dst.display());
+    let (src, dst) = (from_dir.join(name), to_dir.join(to_name));
+    let (backup, kept) = (backup_of(from_dir, name), backup_of(to_dir, to_name));
+    for taken in [&dst, &kept] {
+        if taken.symlink_metadata().is_ok() {
+            bail!("{} already exists", taken.display());
+        }
     }
-    place(&src, &dst, keep_source)?;
+    let odir = to_dir.join(ORIGINALS);
+    let has_backup = match backup.symlink_metadata() {
+        Ok(m) if m.is_file() => true,
+        Ok(_) => bail!("{} is not a copy of the original photo; move it away first", backup.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e).with_context(|| format!("read {}", backup.display())),
+    };
 
-    let backup = backup_of(from_dir, name);
-    if backup.is_file() {
-        let odir = to_dir.join(ORIGINALS);
-        std::fs::create_dir_all(&odir).with_context(|| format!("create {}", odir.display()))?;
-        sidecar::set_hidden(&odir, true);
-        place(&backup, &odir.join(to_name), keep_source)?;
-        let entry = sidecar::read(&from_dir.join(ORIGINALS)).remove(name).unwrap_or_default();
-        sidecar::update(&odir, to_name, |e| *e = entry)?;
-        if !keep_source {
+    // everything is read, and the new entries written, before a file moves
+    let from_all = sidecar::read_checked(from_dir)?;
+    let entry = from_all.get(name).cloned().unwrap_or_default();
+    // a copy of each album the photo is in goes along (Picasa keeps one per folder)
+    let sections = crate::albums::sections_for(&from_all, &entry);
+    // notes already there under this name, of a photo that is away: back in place if a step fails
+    let prior = sidecar::read_checked(to_dir)?.remove(to_name);
+    let kept_entry = sidecar::read_checked(&from_dir.join(ORIGINALS))?.remove(name).unwrap_or_default();
+
+    let undo_entries = || {
+        if has_backup && odir.is_dir() {
+            let _ = sidecar::update(&odir, to_name, |e| *e = Default::default());
+            remove_if_empty(&odir);
+        }
+        let _ = sidecar::update_all(to_dir, |m| {
+            match prior {
+                Some(e) => m.insert(to_name.to_string(), e),
+                None => m.remove(to_name),
+            };
+            crate::albums::tidy(m);
+        });
+    };
+    let put = || -> Result<()> {
+        if has_backup {
+            std::fs::create_dir_all(&odir).with_context(|| format!("create {}", odir.display()))?;
+            sidecar::set_hidden(&odir, true);
+            sidecar::update(&odir, to_name, |e| *e = kept_entry)?;
+        }
+        sidecar::update_all(to_dir, |m| {
+            for (k, e) in sections {
+                m.entry(k).or_insert(e);
+            }
+            m.insert(to_name.to_string(), entry);
+        })?;
+        place(&src, &dst, keep_source)?;
+        if has_backup && let Err(e) = place(&backup, &kept, keep_source) {
+            if keep_source {
+                let _ = std::fs::remove_file(&dst);
+            } else {
+                place(&dst, &src, false).with_context(|| format!("{e:#}; and the photo stayed at {}", dst.display()))?;
+            }
+            return Err(e);
+        }
+        Ok(())
+    };
+    if let Err(e) = put() {
+        // the entry stays with the photo in the one case where it could not be moved back
+        if !dst.exists() {
+            undo_entries();
+        }
+        return Err(e);
+    }
+
+    if !keep_source {
+        if has_backup {
             sidecar::update(&from_dir.join(ORIGINALS), name, |e| *e = Default::default())?;
             remove_if_empty(&from_dir.join(ORIGINALS));
         }
-    }
-
-    // the photo's entry, and a copy of each album it is in (Picasa keeps one per folder)
-    let from_all = sidecar::read(from_dir);
-    let entry = from_all.get(name).cloned().unwrap_or_default();
-    let sections = crate::albums::sections_for(&from_all, &entry);
-    sidecar::update_all(to_dir, |m| {
-        for (k, e) in sections {
-            m.entry(k).or_insert(e);
-        }
-        m.insert(to_name.to_string(), entry);
-    })?;
-    if !keep_source {
         sidecar::update_all(from_dir, |m| {
             m.remove(name);
             crate::albums::tidy(m);
@@ -130,7 +186,10 @@ pub fn rename_photo(dir: &Path, name: &str, new_name: &str) -> Result<String> {
     if new_name.eq_ignore_ascii_case(name) {
         let tmp = format!(".{name}.casapic-rename");
         carry(dir, name, dir, &tmp, false)?;
-        carry(dir, &tmp, dir, &new_name, false)?;
+        if let Err(e) = carry(dir, &tmp, dir, &new_name, false) {
+            carry(dir, &tmp, dir, name, false).with_context(|| format!("{e:#}; and the photo is now called {tmp}"))?;
+            return Err(e);
+        }
         return Ok(new_name);
     }
     if dir.join(&new_name).exists() {
@@ -149,7 +208,7 @@ pub fn transfer_photo(dir: &Path, name: &str, to_dir: &Path, copy: bool) -> Resu
     if same && !copy {
         return Ok(name.to_string());
     }
-    let to_name = free_name(to_dir, name);
+    let to_name = free_photo_name(to_dir, name);
     carry(dir, name, to_dir, &to_name, copy)?;
     Ok(to_name)
 }

@@ -128,7 +128,8 @@ pub fn read_folder(dir: &Path) -> Option<FolderImport> {
     names.sort();
     for name in names {
         let e = &entries[name];
-        if !dir.join(name).is_file() {
+        // a section is a file of this folder
+        if !crate::paths::is_plain_name(name) || !dir.join(name).is_file() {
             continue;
         }
         let (steps, unknown) = translate(&e.filters, e.get("flipped"), e.get("rotate"));

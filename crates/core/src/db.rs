@@ -369,10 +369,13 @@ impl Db {
             // files that cannot hold tags inside (not JPEG) keep them here, in Picasa's
             // `keywords=` and `caption=` lines
             if !e.get("keywords").is_empty() || !e.get("caption").is_empty() {
+                // only what is there replaces what the file itself holds
                 let tags: Vec<String> = e.get("keywords").split(',').map(String::from).collect();
+                let tags = (!e.get("keywords").is_empty()).then(|| join_tags(&tags));
+                let caption = Some(e.get("caption")).filter(|c| !c.is_empty());
                 tx.execute(
-                    "UPDATE photos SET tags = ?1, caption = ?2 WHERE folder_id = ?3 AND name = ?4",
-                    params![join_tags(&tags), e.get("caption"), fid, fname],
+                    "UPDATE photos SET tags = COALESCE(?1, tags), caption = COALESCE(?2, caption) WHERE folder_id = ?3 AND name = ?4",
+                    params![tags, caption, fid, fname],
                 )?;
             }
         }
@@ -396,15 +399,16 @@ impl Db {
         Ok((fid, ids))
     }
 
-    /// Folders under `root` whose path is not in `seen` are removed (folder deleted on disk).
-    pub fn remove_folders_not_in(&self, root: &str, seen: &[String]) -> Result<usize> {
+    /// Folders under `root` whose path is not in `seen` are removed (folder deleted on disk),
+    /// except those in or below a folder that could not be opened (`unread`).
+    pub fn remove_folders_not_in(&self, root: &str, seen: &[String], unread: &[std::path::PathBuf]) -> Result<usize> {
         let c = self.c();
         let keep: std::collections::HashSet<&str> = seen.iter().map(|s| s.as_str()).collect();
         let mut st = c.prepare("SELECT id, path FROM folders WHERE root = ?1")?;
         let gone: Vec<i64> = st
             .query_map([root], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
             .filter_map(|r| r.ok())
-            .filter(|(_, p)| !keep.contains(p.as_str()))
+            .filter(|(_, p)| !keep.contains(p.as_str()) && !unread.iter().any(|u| Path::new(p).starts_with(u)))
             .map(|(id, _)| id)
             .collect();
         drop(st);

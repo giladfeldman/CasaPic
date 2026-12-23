@@ -34,7 +34,19 @@ pub fn backup_of(folder: &Path, file_name: &str) -> PathBuf {
 
 /// Whether the photo has a saved edit that Revert can undo.
 pub fn is_saved(folder: &Path, file_name: &str) -> bool {
-    backup_of(folder, file_name).is_file()
+    kept_original(folder, file_name).unwrap_or(false)
+}
+
+/// Whether an untouched original is kept for the photo. An error when something else sits at
+/// its place (a folder, an empty file): then neither Save nor Revert would be safe.
+fn kept_original(folder: &Path, file_name: &str) -> Result<bool> {
+    let backup = backup_of(folder, file_name);
+    match std::fs::symlink_metadata(&backup) {
+        Ok(m) if m.is_file() && m.len() > 0 => Ok(true),
+        Ok(_) => bail!("{} is not a usable copy of the original photo; move it away first", backup.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e).with_context(|| format!("read {}", backup.display())),
+    }
 }
 
 /// Writes `ops` into the photo itself. The photo's sidecar recipe is cleared (its edits are now
@@ -43,12 +55,15 @@ pub fn save(folder: &Path, file_name: &str, orientation: i64, ops: &[Op]) -> Res
     if ops.is_empty() {
         bail!("nothing to save: the photo has no edits");
     }
+    // the notes beside the photo have to be readable before the photo is touched
+    let mut kept = sidecar::read_checked(&originals_dir(folder))?;
+    sidecar::read_checked(folder)?;
     let photo = folder.join(file_name);
     let jpeg = render_jpeg(&photo, orientation, ops, &ExportOptions { max_edge: None, quality: QUALITY })?;
     let first_save = install(folder, file_name, &jpeg)?;
 
     // the recipe that turns the original into the saved picture
-    let before = if first_save { String::new() } else { sidecar::read(&originals_dir(folder)).remove(file_name).unwrap_or_default().filters };
+    let before = if first_save { String::new() } else { kept.remove(file_name).unwrap_or_default().filters };
     let total = format!("{before}{}", recipe::to_string(ops));
     sidecar::update(&originals_dir(folder), file_name, |e| e.filters = total)?;
     sidecar::update(folder, file_name, |e| e.filters.clear())?;
@@ -77,12 +92,15 @@ pub fn rename_retrying(from: &Path, to: &Path) -> std::io::Result<()> {
 /// time: a kept original is never replaced). Returns whether this was the first change.
 /// Used by Save and by Adjust Date and Time.
 pub fn install(folder: &Path, file_name: &str, bytes: &[u8]) -> Result<bool> {
+    if !crate::paths::is_plain_name(file_name) {
+        bail!("not a file name: {file_name}");
+    }
     let photo = folder.join(file_name);
     let backup = backup_of(folder, file_name);
+    let first = !kept_original(folder, file_name)?;
     let tmp = folder.join(format!(".{file_name}.casapic-save"));
     std::fs::write(&tmp, bytes).with_context(|| format!("write {}", tmp.display()))?;
 
-    let first = !backup.exists();
     if first {
         let dir = originals_dir(folder);
         std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
@@ -107,9 +125,11 @@ pub fn install(folder: &Path, file_name: &str, bytes: &[u8]) -> Result<bool> {
 pub fn revert(folder: &Path, file_name: &str) -> Result<bool> {
     let photo = folder.join(file_name);
     let backup = backup_of(folder, file_name);
-    if !backup.is_file() {
+    if !kept_original(folder, file_name)? {
         return Ok(false);
     }
+    sidecar::read_checked(&originals_dir(folder))?;
+    sidecar::read_checked(folder)?;
     // rename replaces the saved file in one step on the same disk
     rename_retrying(&backup, &photo).with_context(|| format!("restore {}", photo.display()))?;
     let dir = originals_dir(folder);

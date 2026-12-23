@@ -417,8 +417,9 @@ fn crop(img: &Img, x0: f32, y0: f32, x1: f32, y1: f32) -> Img {
     let cl = |v: f32| v.clamp(0.0, 1.0);
     let (ax, bx) = (cl(x0.min(x1)), cl(x0.max(x1)));
     let (ay, by) = (cl(y0.min(y1)), cl(y0.max(y1)));
-    let l = (ax * img.w as f32).round() as usize;
-    let t = (ay * img.h as f32).round() as usize;
+    // at least one pixel is left, also for a crop at the very edge
+    let l = ((ax * img.w as f32).round() as usize).min(img.w - 1);
+    let t = ((ay * img.h as f32).round() as usize).min(img.h - 1);
     let r = ((bx * img.w as f32).round() as usize).clamp(l + 1, img.w);
     let b = ((by * img.h as f32).round() as usize).clamp(t + 1, img.h);
     let nw = r - l;
@@ -434,7 +435,9 @@ fn crop(img: &Img, x0: f32, y0: f32, x1: f32, y1: f32) -> Img {
 pub fn straighten_scale(w: f32, h: f32, deg: f32) -> f32 {
     let t = deg.abs().to_radians();
     let (c, s) = (t.cos(), t.sin());
-    (w / (w * c + h * s)).min(h / (w * s + h * c))
+    let scale = (w / (w * c + h * s)).min(h / (w * s + h * c));
+    // past a quarter turn the formula leaves the range 0-1, which would ask for a huge picture
+    if scale.is_finite() { scale.clamp(0.0, 1.0) } else { 1.0 }
 }
 
 fn straighten(img: &Img, deg: f32) -> Img {

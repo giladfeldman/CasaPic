@@ -7,7 +7,7 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::Result;
 
 use crate::recipe::Op;
 use crate::render::{self, Img};
@@ -25,12 +25,7 @@ pub fn export(src: &Path, orientation: i64, ops: &[Op], dest_dir: &Path, opt: &E
     std::fs::create_dir_all(dest_dir)?;
     let jpeg = render_jpeg(src, orientation, ops, opt)?;
     let stem = src.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "photo".into());
-    let dest = crate::paths::unused_name(dest_dir, &stem, "jpg");
-    if dest.canonicalize().ok() == src.canonicalize().ok() {
-        bail!("refusing to overwrite the original");
-    }
-    std::fs::write(&dest, jpeg).with_context(|| format!("write {}", dest.display()))?;
-    Ok(dest)
+    crate::paths::write_unused(dest_dir, &stem, "jpg", &jpeg)
 }
 
 /// `src` with `ops` applied, upright, encoded as JPEG carrying the original's EXIF.
