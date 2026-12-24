@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use casapic_core::{export, files, paths, recipe};
+use casapic_core::{export, files, paths, recipe, save};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use super::{App, Job, Res, err, folder_and_name};
@@ -182,17 +182,20 @@ pub(crate) fn save_copy(h: AppHandle, app: State<'_, App>, id: i64, dest: Option
     let ops = recipe::parse(&p.recipe);
     let jpeg = export::render_jpeg(&src, p.orientation, &ops, &export::ExportOptions { max_edge: None, quality: 95 }).map_err(err)?;
     let target = match dest {
-        Some(d) => PathBuf::from(d),
+        Some(d) => {
+            let target = PathBuf::from(d);
+            if target.canonicalize().ok().is_some_and(|t| src.canonicalize().ok() == Some(t)) {
+                return Err("Save As cannot write over the photo itself; use Save for that".into());
+            }
+            save::write_as(&target, &jpeg).map_err(|e| format!("{e:#}"))?;
+            target
+        }
         None => {
             let (dir, name) = folder_and_name(&src)?;
             let stem = Path::new(&name).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-            paths::numbered_name(dir, &stem, "jpg")
+            paths::write_numbered(dir, &stem, "jpg", &jpeg).map_err(|e| format!("{e:#}"))?
         }
     };
-    if target.canonicalize().ok().is_some_and(|t| src.canonicalize().ok() == Some(t)) {
-        return Err("Save As cannot write over the photo itself; use Save for that".into());
-    }
-    std::fs::write(&target, jpeg).map_err(|e| format!("write {}: {e}", target.display()))?;
     if let Some(dir) = target.parent() {
         refresh(&h, &app, &BTreeSet::from([dir.to_path_buf()]));
     }

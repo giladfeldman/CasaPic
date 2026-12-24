@@ -9,6 +9,7 @@
 //! ```
 
 use std::collections::{BTreeMap, HashMap};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -55,7 +56,8 @@ pub fn path_for(folder: &Path) -> PathBuf {
 pub fn parse(text: &str) -> HashMap<String, Entry> {
     let mut out: HashMap<String, Entry> = HashMap::new();
     let mut cur: Option<String> = None;
-    for line in text.lines() {
+    // some editors put a byte-order mark before the first line
+    for line in text.trim_start_matches('\u{feff}').lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
             continue;
@@ -131,7 +133,7 @@ static REWRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 pub fn update(folder: &Path, file_name: &str, f: impl FnOnce(&mut Entry)) -> Result<Entry> {
     let _one = REWRITE.lock().unwrap_or_else(|e| e.into_inner());
     let mut all = read_checked(folder)?;
-    let mut e = all.remove(file_name).unwrap_or_default();
+    let mut e = take(folder, &mut all, file_name).unwrap_or_default();
     f(&mut e);
     if !e.is_empty() {
         all.insert(file_name.to_string(), e.clone());
@@ -149,6 +151,57 @@ pub fn update_all(folder: &Path, f: impl FnOnce(&mut HashMap<String, Entry>)) ->
     write(folder, &all)
 }
 
+/// Takes an entry out, whatever the capitals of its name: Windows finds a file either way, and
+/// a file can be renamed by capitals alone outside CasaPic. Where both names are files of their
+/// own (a folder set to tell capitals apart), each keeps its notes.
+pub fn take(folder: &Path, entries: &mut HashMap<String, Entry>, file_name: &str) -> Option<Entry> {
+    let key = key_of(folder, entries, file_name)?;
+    entries.remove(&key)
+}
+
+/// The section with the notes of `file_name`. To be asked while the file is still there.
+pub(crate) fn key_of(folder: &Path, entries: &HashMap<String, Entry>, file_name: &str) -> Option<String> {
+    if entries.contains_key(file_name) {
+        return Some(file_name.to_string());
+    }
+    let key = entries.keys().find(|k| k.to_lowercase() == file_name.to_lowercase())?;
+    let names: Vec<_> = std::fs::read_dir(folder).ok()?.flatten().map(|e| e.file_name()).collect();
+    let both = names.iter().any(|n| **n == **key) && names.iter().any(|n| n == file_name);
+    (!both).then(|| key.clone())
+}
+
+/// One photo's notes, for display.
+pub fn notes_of(folder: &Path, file_name: &str) -> Entry {
+    take(folder, &mut read(folder), file_name).unwrap_or_default()
+}
+
+/// A free section name to keep the notes of a photo that is away under, when another photo takes
+/// its name. A file name cannot hold the colon, so no photo ever finds them by mistake.
+pub(crate) fn older_key(entries: &HashMap<String, Entry>, file_name: &str) -> String {
+    let first = format!("older:{file_name}");
+    if !entries.contains_key(&first) {
+        return first;
+    }
+    (2..).map(|n| format!("{first}:{n}")).find(|k| !entries.contains_key(k)).expect("a free name")
+}
+
+/// Keeps the notes stored for `file_name` under another name, so that a new photo of that name
+/// starts without them. Returns where they are now, if there were any.
+pub(crate) fn set_aside(folder: &Path, file_name: &str) -> Result<Option<String>> {
+    if take(folder, &mut read_checked(folder)?, file_name).is_none() {
+        return Ok(None);
+    }
+    let mut key = None;
+    update_all(folder, |m| {
+        if let Some(e) = take(folder, m, file_name) {
+            let k = older_key(m, file_name);
+            m.insert(k.clone(), e);
+            key = Some(k);
+        }
+    })?;
+    Ok(key)
+}
+
 fn write(folder: &Path, entries: &HashMap<String, Entry>) -> Result<()> {
     let target = path_for(folder);
     let text = render(entries);
@@ -159,11 +212,18 @@ fn write(folder: &Path, entries: &HashMap<String, Entry>) -> Result<()> {
         return Ok(());
     }
     let tmp = folder.join(".casapic.ini.tmp");
-    std::fs::write(&tmp, text.as_bytes()).with_context(|| format!("write {}", tmp.display()))?;
+    // on the disk before it takes the old file's place, so a power cut leaves one or the other
+    std::fs::File::create(&tmp)
+        .and_then(|mut f| f.write_all(text.as_bytes()).and_then(|_| f.sync_all()))
+        .with_context(|| format!("write {}", tmp.display()))?;
     // A hidden target can refuse replacement on Windows; unhide it first.
     set_hidden(&target, false);
-    std::fs::rename(&tmp, &target).with_context(|| format!("replace {}", target.display()))?;
+    let replaced = crate::save::rename_retrying(&tmp, &target);
     set_hidden(&target, true);
+    if let Err(e) = replaced {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("replace {}", target.display()));
+    }
     Ok(())
 }
 

@@ -1,13 +1,11 @@
 //! Export Picture to Folder: writes an edited copy; the original is only read.
 //!
-//! The copy keeps the original's camera data (EXIF), with two corrections so other programs
-//! show it right: orientation is set to "upright" (the rotation is now in the pixels) and the
-//! embedded preview is unlinked (it would show the unedited picture).
+//! The copy keeps what else the photo holds: camera data, tags, caption, colour profile
+//! (`embed.rs`).
 
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 
 use crate::recipe::Op;
 use crate::render::{self, Img};
@@ -28,8 +26,14 @@ pub fn export(src: &Path, orientation: i64, ops: &[Op], dest_dir: &Path, opt: &E
     crate::paths::write_unused(dest_dir, &stem, "jpg", &jpeg)
 }
 
-/// `src` with `ops` applied, upright, encoded as JPEG carrying the original's EXIF.
+/// `src` with `ops` applied, upright, encoded as JPEG with everything else the photo holds.
 pub fn render_jpeg(src: &Path, orientation: i64, ops: &[Op], opt: &ExportOptions) -> Result<Vec<u8>> {
+    let file = std::fs::read(src).with_context(|| format!("read {}", src.display()))?;
+    Ok(crate::embed::complete(src, &file, &render_picture(src, orientation, ops, opt)?))
+}
+
+/// The picture alone, for showing and printing.
+pub fn render_picture(src: &Path, orientation: i64, ops: &[Op], opt: &ExportOptions) -> Result<Vec<u8>> {
     let (w0, h0) = crate::wic::dimensions(src)?;
     // upright size, then size after the recipe
     let (uw, uh) = if orientation >= 5 { (h0 as f32, w0 as f32) } else { (w0 as f32, h0 as f32) };
@@ -49,77 +53,5 @@ pub fn render_jpeg(src: &Path, orientation: i64, ops: &[Op], opt: &ExportOptions
             let (tw, th) = crate::wic::fit(out.width(), out.height(), m);
             out = image::imageops::resize(&out, tw, th, image::imageops::FilterType::CatmullRom);
         }
-    let jpeg = crate::thumbs::encode_jpeg(&out, opt.quality.clamp(1, 100))?;
-    Ok(match original_exif(src) {
-        Some(app1) => insert_app1(&jpeg, &app1),
-        None => jpeg,
-    })
-}
-
-/// The original's EXIF APP1 segment, patched (orientation = 1, embedded preview unlinked).
-fn original_exif(src: &Path) -> Option<Vec<u8>> {
-    let mut head = Vec::new();
-    std::fs::File::open(src).ok()?.take(256 * 1024).read_to_end(&mut head).ok()?;
-    if !head.starts_with(&[0xFF, 0xD8]) {
-        return None;
-    }
-    let mut i = 2;
-    while i + 4 <= head.len() && head[i] == 0xFF {
-        let marker = head[i + 1];
-        let len = u16::from_be_bytes([head[i + 2], head[i + 3]]) as usize;
-        if marker == 0xE1 && head.get(i + 4..i + 10) == Some(b"Exif\0\0") {
-            let mut seg = head.get(i..i + 2 + len)?.to_vec();
-            patch_tiff(&mut seg[10..]);
-            return Some(seg);
-        }
-        if marker == 0xDA {
-            break;
-        }
-        i += 2 + len;
-    }
-    None
-}
-
-/// In a TIFF/EXIF block: set Orientation (0x0112) to 1 and cut the link to IFD1.
-fn patch_tiff(t: &mut [u8]) -> Option<()> {
-    let le = match t.get(0..2)? {
-        b"II" => true,
-        b"MM" => false,
-        _ => return None,
-    };
-    let rd16 = |b: &[u8], o: usize| -> Option<u16> {
-        let x = [*b.get(o)?, *b.get(o + 1)?];
-        Some(if le { u16::from_le_bytes(x) } else { u16::from_be_bytes(x) })
-    };
-    let rd32 = |b: &[u8], o: usize| -> Option<u32> {
-        let x = [*b.get(o)?, *b.get(o + 1)?, *b.get(o + 2)?, *b.get(o + 3)?];
-        Some(if le { u32::from_le_bytes(x) } else { u32::from_be_bytes(x) })
-    };
-    let ifd0 = rd32(t, 4)? as usize;
-    let n = rd16(t, ifd0)? as usize;
-    for k in 0..n {
-        let e = ifd0 + 2 + k * 12;
-        if rd16(t, e)? == 0x0112 {
-            let one = if le { 1u16.to_le_bytes() } else { 1u16.to_be_bytes() };
-            t.get_mut(e + 8..e + 10)?.copy_from_slice(&one);
-        }
-    }
-    let next = ifd0 + 2 + n * 12;
-    t.get_mut(next..next + 4)?.copy_from_slice(&[0, 0, 0, 0]);
-    Some(())
-}
-
-/// Puts an APP1 segment right after the JPEG start marker (dropping any JFIF APP0 header,
-/// since EXIF files should start with APP1).
-fn insert_app1(jpeg: &[u8], app1: &[u8]) -> Vec<u8> {
-    let mut rest = &jpeg[2..];
-    if rest.len() > 4 && rest[0] == 0xFF && rest[1] == 0xE0 {
-        let len = u16::from_be_bytes([rest[2], rest[3]]) as usize;
-        rest = &rest[2 + len..];
-    }
-    let mut out = Vec::with_capacity(jpeg.len() + app1.len());
-    out.extend_from_slice(&[0xFF, 0xD8]);
-    out.extend_from_slice(app1);
-    out.extend_from_slice(rest);
-    out
+    crate::thumbs::encode_jpeg(&out, opt.quality.clamp(1, 100))
 }

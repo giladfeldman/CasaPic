@@ -36,7 +36,8 @@ The [user guide](docs/user-guide.md) explains each of these step by step.
 - Undo and redo, copy and paste all effects, batch edit, before/after view, flip.
 - Zoom from Fit up to 400% with a slider, Ctrl+mouse wheel, and an overview map.
 - Save writes the edited photo and keeps the untouched original in a hidden
-  `.casapicoriginals` folder, so Revert always works.
+  `.casapicoriginals` folder, so Revert can bring it back. Tags, caption, camera data and
+  colour profile stay in the saved photo.
 
 ![Editing a photo in the Studio tab, in dark mode](docs/images/studio-dark.jpg)
 
@@ -58,7 +59,7 @@ own files are only read, never changed.
 | What | Where |
 |---|---|
 | Stars, edits, albums of a folder | a hidden `.casapic.ini` file in that folder |
-| Tags and captions | inside the photo file (XMP and IPTC, as Picasa wrote them) |
+| Tags and captions | inside a JPEG photo (XMP and IPTC, as Picasa wrote them); for other formats in `.casapic.ini` |
 | Untouched originals of saved photos | a hidden `.casapicoriginals` folder beside them |
 | Settings, thumbnail cache, search index | `%LOCALAPPDATA%\org.casapic.app\library`, one per Windows user |
 
@@ -168,6 +169,6 @@ Versions released before 2026-11-06 were licensed under GPL-3.0 and remain avail
 
 **How to cite.** If you use this software in research, please cite it. GitHub's *Cite this repository* button (from [CITATION.cff](CITATION.cff)) gives APA and BibTeX. In APA style:
 
-> Feldman, G. (2026). *CasaPic* (Version 0.1.1) [Computer software]. https://github.com/giladfeldman/CasaPic
+> Feldman, G. (2026). *CasaPic* (Version 0.1.2) [Computer software]. https://github.com/giladfeldman/CasaPic
 
 <!-- license-citation:end -->

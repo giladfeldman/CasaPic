@@ -14,6 +14,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::save::{ORIGINALS, backup_of};
 use crate::sidecar;
+use crate::store::{self, Whose, remove_if_empty};
 
 /// A name for `file_name` that is free in `dir`: the name itself, else `stem-1.ext`, ...
 pub fn free_name(dir: &Path, file_name: &str) -> String {
@@ -61,18 +62,32 @@ pub fn check_name(name: &str) -> Result<()> {
 /// Copies or moves a file; a move to another disk becomes copy-then-remove.
 fn place(src: &Path, dst: &Path, keep_source: bool) -> Result<()> {
     if keep_source {
-        std::fs::copy(src, dst).with_context(|| format!("copy {} to {}", src.display(), dst.display()))?;
-        return Ok(());
+        return store::copy_whole(src, dst);
     }
     if crate::save::rename_retrying(src, dst).is_ok() {
         return Ok(());
     }
-    std::fs::copy(src, dst).with_context(|| format!("copy {} to {}", src.display(), dst.display()))?;
+    store::copy_whole(src, dst)?;
     if let Err(e) = std::fs::remove_file(src) {
         let _ = std::fs::remove_file(dst);
         return Err(e).with_context(|| format!("remove {} after copying it", src.display()));
     }
     Ok(())
+}
+
+/// Whether an original kept under the photo's name goes with the photo: one that belongs to
+/// another picture stays where it is.
+fn has_own_original(dir: &Path, name: &str) -> Result<bool> {
+    let backup = backup_of(dir, name);
+    match backup.symlink_metadata() {
+        Ok(m) if m.is_file() => {}
+        Ok(_) => bail!("{} is not a copy of the original photo; move it away first", backup.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e).with_context(|| format!("read {}", backup.display())),
+    }
+    let photo = dir.join(name);
+    let now = std::fs::read(&photo).with_context(|| format!("read {}", photo.display()))?;
+    Ok(store::look_up(dir, name, &now)?.whose != Whose::Other)
 }
 
 /// Moves (or copies) a photo with its sidecar entry and saved original to `to_dir/to_name`.
@@ -87,21 +102,21 @@ fn carry(from_dir: &Path, name: &str, to_dir: &Path, to_name: &str, keep_source:
         }
     }
     let odir = to_dir.join(ORIGINALS);
-    let has_backup = match backup.symlink_metadata() {
-        Ok(m) if m.is_file() => true,
-        Ok(_) => bail!("{} is not a copy of the original photo; move it away first", backup.display()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-        Err(e) => return Err(e).with_context(|| format!("read {}", backup.display())),
-    };
+    let has_backup = has_own_original(from_dir, name)?;
 
     // everything is read, and the new entries written, before a file moves
     let from_all = sidecar::read_checked(from_dir)?;
-    let entry = from_all.get(name).cloned().unwrap_or_default();
+    let key = sidecar::key_of(from_dir, &from_all, name).unwrap_or_else(|| name.to_string());
+    let entry = from_all.get(&key).cloned().unwrap_or_default();
     // a copy of each album the photo is in goes along (Picasa keeps one per folder)
     let sections = crate::albums::sections_for(&from_all, &entry);
-    // notes already there under this name, of a photo that is away: back in place if a step fails
-    let prior = sidecar::read_checked(to_dir)?.remove(to_name);
-    let kept_entry = sidecar::read_checked(&from_dir.join(ORIGINALS))?.remove(name).unwrap_or_default();
+    // notes already there under this name, of a photo that is away: they are kept under another
+    // name, and are back in place if a step fails
+    let mut to_all = sidecar::read_checked(to_dir)?;
+    // (a change of capitals passes through a third name, so these are never the photo's own)
+    let prior = to_all.remove(to_name);
+    let prior_key = sidecar::older_key(&to_all, to_name);
+    let kept_entry = sidecar::take(&from_dir.join(ORIGINALS), &mut sidecar::read_checked(&from_dir.join(ORIGINALS))?, name).unwrap_or_default();
 
     let undo_entries = || {
         if has_backup && odir.is_dir() {
@@ -109,8 +124,11 @@ fn carry(from_dir: &Path, name: &str, to_dir: &Path, to_name: &str, keep_source:
             remove_if_empty(&odir);
         }
         let _ = sidecar::update_all(to_dir, |m| {
-            match prior {
-                Some(e) => m.insert(to_name.to_string(), e),
+            match &prior {
+                Some(e) => {
+                    m.remove(&prior_key);
+                    m.insert(to_name.to_string(), e.clone())
+                }
                 None => m.remove(to_name),
             };
             crate::albums::tidy(m);
@@ -125,6 +143,9 @@ fn carry(from_dir: &Path, name: &str, to_dir: &Path, to_name: &str, keep_source:
         sidecar::update_all(to_dir, |m| {
             for (k, e) in sections {
                 m.entry(k).or_insert(e);
+            }
+            if let Some(p) = &prior {
+                m.insert(prior_key.clone(), p.clone());
             }
             m.insert(to_name.to_string(), entry);
         })?;
@@ -149,28 +170,22 @@ fn carry(from_dir: &Path, name: &str, to_dir: &Path, to_name: &str, keep_source:
 
     if !keep_source {
         if has_backup {
-            sidecar::update(&from_dir.join(ORIGINALS), name, |e| *e = Default::default())?;
+            store::set_entry(from_dir, name, Default::default())?;
             remove_if_empty(&from_dir.join(ORIGINALS));
         }
         sidecar::update_all(from_dir, |m| {
-            m.remove(name);
+            m.remove(&key);
             crate::albums::tidy(m);
         })?;
     }
     Ok(())
 }
 
-fn remove_if_empty(dir: &Path) {
-    if std::fs::read_dir(dir).map(|mut d| d.next().is_none()).unwrap_or(false) {
-        sidecar::set_hidden(dir, false);
-        let _ = std::fs::remove_dir(dir);
-    }
-}
-
 /// Renames a photo in its folder. The extension is kept when the new name leaves it out.
 /// Returns the new file name.
 pub fn rename_photo(dir: &Path, name: &str, new_name: &str) -> Result<String> {
     check_name(new_name)?;
+    let _one = crate::save::one_at_a_time();
     let mut new_name = new_name.trim().to_string();
     let ext = Path::new(name).extension().map(|e| e.to_string_lossy().to_lowercase());
     let new_ext = Path::new(&new_name).extension().map(|e| e.to_string_lossy().to_lowercase());
@@ -208,6 +223,7 @@ pub fn transfer_photo(dir: &Path, name: &str, to_dir: &Path, copy: bool) -> Resu
     if same && !copy {
         return Ok(name.to_string());
     }
+    let _one = crate::save::one_at_a_time();
     let to_name = free_photo_name(to_dir, name);
     carry(dir, name, to_dir, &to_name, copy)?;
     Ok(to_name)
@@ -215,16 +231,27 @@ pub fn transfer_photo(dir: &Path, name: &str, to_dir: &Path, copy: bool) -> Resu
 
 /// Sends a photo to the Windows Recycle Bin, with its saved original; its sidecar entry goes.
 pub fn delete_photo(dir: &Path, name: &str) -> Result<()> {
+    delete_photo_with(dir, name, |p| Ok(trash::delete(p)?))
+}
+
+/// `delete_photo` with the step that takes one file away.
+fn delete_photo_with(dir: &Path, name: &str, bin: impl Fn(&Path) -> Result<()>) -> Result<()> {
+    let _one = crate::save::one_at_a_time();
     let photo = dir.join(name);
-    trash::delete(&photo).with_context(|| format!("move {} to the Recycle Bin", photo.display()))?;
     let backup = backup_of(dir, name);
-    if backup.is_file() {
-        trash::delete(&backup).with_context(|| format!("move {} to the Recycle Bin", backup.display()))?;
-        sidecar::update(&dir.join(ORIGINALS), name, |e| *e = Default::default())?;
+    // nothing usable at the original's place is no reason to refuse; an original that cannot be
+    // read is
+    let odd = backup.symlink_metadata().is_ok_and(|m| !m.is_file());
+    let with_original = !odd && has_own_original(dir, name)?;
+    let key = sidecar::key_of(dir, &sidecar::read_checked(dir)?, name).unwrap_or_else(|| name.to_string());
+    bin(&photo).with_context(|| format!("move {} to the Recycle Bin", photo.display()))?;
+    if with_original {
+        bin(&backup).with_context(|| format!("move {} to the Recycle Bin", backup.display()))?;
+        store::set_entry(dir, name, Default::default())?;
         remove_if_empty(&dir.join(ORIGINALS));
     }
     sidecar::update_all(dir, |m| {
-        m.remove(name);
+        m.remove(&key);
         crate::albums::tidy(m);
     })?;
     Ok(())
@@ -426,6 +453,30 @@ mod tests {
         let m = move_folder(&r, &b).unwrap();
         assert_eq!(m, b.join("Renamed"));
         assert!(move_folder(&b, &m).is_err(), "not into itself");
+    }
+
+    #[test]
+    fn delete_takes_its_own_original_and_leaves_another_pictures() {
+        for other in [false, true] {
+            let (_t, a, b) = setup();
+            std::fs::write(a.join("x.jpg"), b"first picture").unwrap();
+            sidecar::update(&a, "x.jpg", |e| e.star = true).unwrap();
+            crate::save::install(&a, "x.jpg", b"first picture, changed").unwrap();
+            if other {
+                // a complete other picture under the same name
+                let img = image::RgbImage::from_pixel(16, 16, image::Rgb([9, 9, 200]));
+                std::fs::write(a.join("x.jpg"), crate::thumbs::encode_jpeg(&img, 90).unwrap()).unwrap();
+            }
+            let n = std::cell::Cell::new(0);
+            delete_photo_with(&a, "x.jpg", |p| {
+                n.set(n.get() + 1);
+                Ok(std::fs::rename(p, b.join(n.get().to_string()))?)
+            })
+            .unwrap();
+            assert_eq!(n.get(), if other { 1 } else { 2 });
+            assert!(!a.join("x.jpg").exists() && !sidecar::read(&a).contains_key("x.jpg"));
+            assert_eq!(backup_of(&a, "x.jpg").exists(), other);
+        }
     }
 
     /// Delete really goes to the Recycle Bin: the file can be restored from there byte for byte.

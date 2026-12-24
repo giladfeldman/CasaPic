@@ -134,9 +134,18 @@ pub fn is_plain_name(name: &str) -> bool {
 /// The name is taken in the same step that finds it free, so two exports running side by side
 /// never get the same one, and nothing that exists is ever replaced.
 pub fn write_unused(dir: &Path, stem: &str, ext: &str, bytes: &[u8]) -> Result<PathBuf> {
+    write_new(|| unused_name(dir, stem, ext), bytes)
+}
+
+/// `write_unused` for a copy beside the photo: always a numbered name.
+pub fn write_numbered(dir: &Path, stem: &str, ext: &str, bytes: &[u8]) -> Result<PathBuf> {
+    write_new(|| numbered_name(dir, stem, ext), bytes)
+}
+
+fn write_new(free: impl Fn() -> PathBuf, bytes: &[u8]) -> Result<PathBuf> {
     use std::io::Write;
     loop {
-        let dest = unused_name(dir, stem, ext);
+        let dest = free();
         let mut file = match std::fs::OpenOptions::new().write(true).create_new(true).open(&dest) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && dest.symlink_metadata().is_ok_and(|m| !m.is_symlink()) => continue,
@@ -146,6 +155,10 @@ pub fn write_unused(dir: &Path, stem: &str, ext: &str, bytes: &[u8]) -> Result<P
             drop(file);
             let _ = std::fs::remove_file(&dest);
             return Err(e).with_context(|| format!("write {}", dest.display()));
+        }
+        // notes left by a photo that had this name are not about the new picture
+        if let (Some(dir), Some(name)) = (dest.parent(), dest.file_name()) {
+            let _ = crate::sidecar::set_aside(dir, &name.to_string_lossy());
         }
         return Ok(dest);
     }

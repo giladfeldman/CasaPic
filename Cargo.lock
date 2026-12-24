@@ -425,7 +425,7 @@ dependencies = [
 
 [[package]]
 name = "casapic"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -444,7 +444,7 @@ dependencies = [
 
 [[package]]
 name = "casapic-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "chrono",
@@ -455,6 +455,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "trash",
  "walkdir",

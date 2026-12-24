@@ -14,14 +14,16 @@ use windows::Win32::System::Com::*;
 use windows::core::PCWSTR;
 
 thread_local! {
-    static FACTORY: Option<IWICImagingFactory> = unsafe {
+    // never released: Windows runs a thread's clean-up while it holds the lock it loads programs
+    // with, and releasing COM objects there can block every other thread for good
+    static FACTORY: std::mem::ManuallyDrop<Option<IWICImagingFactory>> = std::mem::ManuallyDrop::new(unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()
-    };
+    });
 }
 
 fn with_factory<T>(f: impl FnOnce(&IWICImagingFactory) -> Result<T>) -> Result<T> {
-    FACTORY.with(|fac| match fac {
+    FACTORY.with(|fac| match &**fac {
         Some(fac) => f(fac),
         None => Err(anyhow!("Windows Imaging Component is unavailable")),
     })
@@ -47,6 +49,30 @@ pub fn dimensions(path: &Path) -> Result<(u32, u32)> {
         fr.GetSize(&mut w, &mut h)?;
         Ok((w, h))
     })
+}
+
+/// The colour profile (ICC) stored in the photo, whatever its format.
+pub fn color_profile(path: &Path) -> Option<Vec<u8>> {
+    with_factory(|fac| unsafe {
+        let fr = frame(fac, path)?;
+        let mut n = 0;
+        fr.GetColorContexts(&mut [], &mut n)?;
+        let mut all = (0..n).map(|_| fac.CreateColorContext().map(Some)).collect::<windows::core::Result<Vec<_>>>()?;
+        fr.GetColorContexts(&mut all, &mut n)?;
+        for c in all.iter().flatten() {
+            if c.GetType()? != WICColorContextProfile {
+                continue;
+            }
+            let mut len = 0;
+            let _ = c.GetProfileBytes(&mut [], &mut len); // only asks for the length
+            let mut bytes = vec![0u8; len as usize];
+            c.GetProfileBytes(&mut bytes, &mut len)?;
+            return Ok(Some(bytes));
+        }
+        Ok(None)
+    })
+    .ok()
+    .flatten()
 }
 
 /// Decodes so that the result fits inside `max_edge` (never enlarges). `None` = full size.

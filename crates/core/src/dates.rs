@@ -341,11 +341,12 @@ pub fn rewrite(file: &[u8], change: Change, fallback: i64) -> Result<Option<Vec<
 /// Changes the date inside `folder/file_name`, keeping the untouched original first (unless an
 /// earlier Save or date change already kept it). Returns false when nothing needed changing.
 pub fn adjust(folder: &Path, file_name: &str, change: Change, fallback: i64) -> Result<bool> {
+    let _one = crate::save::one_at_a_time();
     let photo = folder.join(file_name);
     let mut bytes = Vec::new();
     std::fs::File::open(&photo).and_then(|mut f| f.read_to_end(&mut bytes)).with_context(|| format!("read {}", photo.display()))?;
     let Some(new) = rewrite(&bytes, change, fallback)? else { return Ok(false) };
-    crate::save::install(folder, file_name, &new)?;
+    crate::save::replace(folder, file_name, &bytes, &new)?;
     Ok(true)
 }
 

@@ -42,8 +42,9 @@ Photo Tray along the bottom.
 | See everything by month | View ▸ Timeline (Ctrl+5) |
 | Hide a photo | Picture ▸ Hide; View ▸ Hidden Pictures shows hidden ones again |
 
-Tags and captions are written inside the photo file, where Picasa and most other photo programs
-can read them. CasaPic keeps the untouched original first.
+Tags and captions are written inside a JPEG photo, where Picasa and most other photo programs
+can read them; CasaPic keeps the untouched original first. For other formats they are kept beside
+the photo in `.casapic.ini`.
 
 ### Files
 
@@ -86,6 +87,15 @@ it to move around. The Fit and 100% buttons jump straight to those sizes.
 Edits are kept as a recipe beside the photo and shown everywhere in CasaPic, but the photo file
 itself does not change until you press **Save** (Ctrl+S). Save writes the edited photo and
 keeps the untouched original in a hidden `.casapicoriginals` folder; **Revert** brings it back.
+Both keep the photo's tags and caption, and Save keeps its camera data (date, place, camera) and
+colour profile. The saved photo is a JPEG picture, also when the file is a PNG, TIFF, WebP or HEIC.
+
+CasaPic knows an original by its content, not only by its name. When another photo has taken the
+name of one you saved earlier, Revert is not offered for it, and the earlier original stays in the
+hidden folder. Pictures that had to make room are in the folder `older` inside
+`.casapicoriginals`: earlier originals, a photo replaced by Save As, and saved photos that another
+program or an earlier version of CasaPic had changed. CasaPic never empties that folder; you can
+delete from it what you do not need.
 
 ### The Studio tab
 

@@ -89,7 +89,7 @@ impl Viewer {
     }
 
     fn recipe_of(&self, name: &str) -> String {
-        sidecar::read(&self.folder).get(name).map(|e| e.filters.clone()).unwrap_or_default()
+        sidecar::notes_of(&self.folder, name).filters
     }
 
     /// The photo upright, with its CasaPic edits, as a JPEG fitting `edge` (0 = full size).
@@ -189,7 +189,7 @@ pub(crate) fn viewer_info(v: State<'_, Viewer>, index: usize) -> Res<PhotoInfo> 
     if (5..=8).contains(&m.orientation) {
         (w, h) = (h, w);
     }
-    let entry = sidecar::read(&v.folder).remove(&name).unwrap_or_default();
+    let entry = sidecar::notes_of(&v.folder, &name);
     let ops = recipe::parse(&entry.filters);
     let (ow, oh) = render::output_size(w as f32, h as f32, &ops);
     let md = std::fs::metadata(&path).ok();

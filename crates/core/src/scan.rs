@@ -132,7 +132,7 @@ pub fn scan_folder(db: &Db, dir: &Path, root: &str) -> Result<Option<(usize, Vec
     {
         return Ok(Some((db.folder_index(fid)?.len(), Vec::new())));
     }
-    let sidecar = sidecar.unwrap_or_default();
+    let mut sidecar = sidecar.unwrap_or_default();
     if let Ok(rd) = listing {
         for e in rd.flatten() {
             let p = e.path();
@@ -140,6 +140,18 @@ pub fn scan_folder(db: &Db, dir: &Path, root: &str) -> Result<Option<(usize, Vec
             if md.is_file() && is_image(&p) {
                 files.push((e.file_name().to_string_lossy().to_string(), md.len() as i64, mtime_of(&md)));
             }
+        }
+    }
+    // notes under the photo's name in other capitals are its own
+    let names: std::collections::HashSet<&str> = files.iter().map(|f| f.0.as_str()).collect();
+    let strays: Vec<String> = sidecar.keys().filter(|k| !names.contains(k.as_str())).cloned().collect();
+    for k in strays {
+        let mut same = files.iter().filter(|f| f.0.to_lowercase() == k.to_lowercase());
+        if let Some((name, ..)) = same.next()
+            && !sidecar.contains_key(name)
+            && let Some(e) = sidecar.remove(&k)
+        {
+            sidecar.insert(name.clone(), e);
         }
     }
     let existing = db.folder_id(&path_s)?;
@@ -278,13 +290,16 @@ mod tests {
         crate::sidecar::update(&dir, "b.jpg", |e| e.set("hidden", "yes")).unwrap();
         crate::sidecar::update(&dir, crate::sidecar::FOLDER_SECTION, |e| e.set("P2category", "Hidden Folders")).unwrap();
 
+        // renamed by capitals alone, outside CasaPic
+        std::fs::rename(dir.join("b.jpg"), dir.join("B.jpg")).unwrap();
+
         let db = Db::open_in_memory().unwrap();
         scan_root(&db, d.path()).unwrap();
         let folder = &db.folders().unwrap()[0];
         assert!(folder.hidden);
         let ps = db.photos(folder.id).unwrap();
         let a = ps.iter().find(|p| p.name == "a.jpg").unwrap();
-        let b = ps.iter().find(|p| p.name == "b.jpg").unwrap();
+        let b = ps.iter().find(|p| p.name == "B.jpg").unwrap();
         assert_eq!((a.tags.clone(), a.caption.as_str()), (l.tags.clone(), "At the lake"));
         assert_eq!(a.albums, std::slice::from_ref(&hol.token));
         assert!(b.hidden && !a.hidden);

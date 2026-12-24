@@ -27,7 +27,7 @@ mod viewer;
 type Res<T> = Result<T, String>;
 
 fn err<E: std::fmt::Display>(e: E) -> String {
-    e.to_string()
+    format!("{e:#}")
 }
 
 /// Work for the thumbnail thread.
@@ -1066,7 +1066,7 @@ fn render_photo(app: &App, id: i64, edge: u32) -> Res<Vec<u8>> {
     let p = app.db.photo(id).map_err(err)?.ok_or("photo not found")?;
     let path = app.db.photo_path(id).map_err(err)?.ok_or("photo not found")?;
     let opt = export::ExportOptions { max_edge: Some(edge), quality: 90 };
-    export::render_jpeg(&path, p.orientation, &recipe::parse(&p.recipe), &opt).map_err(err)
+    export::render_picture(&path, p.orientation, &recipe::parse(&p.recipe), &opt).map_err(err)
 }
 
 /// Picture Collage: writes the finished collage (JPEG bytes in the request body, its name in
@@ -1084,8 +1084,7 @@ fn save_collage(request: tauri::ipc::Request<'_>) -> Res<String> {
     let name = if name.trim().is_empty() { "Collage".to_string() } else { name.trim().to_string() };
     let dir = paths::collage_dir();
     std::fs::create_dir_all(&dir).map_err(err)?;
-    let dest = paths::unused_name(&dir, &name, "jpg");
-    std::fs::write(&dest, jpeg).map_err(err)?;
+    let dest = paths::write_unused(&dir, &name, "jpg", jpeg).map_err(err)?;
     Ok(dest.to_string_lossy().to_string())
 }
 

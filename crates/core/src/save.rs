@@ -1,52 +1,61 @@
 //! Save and Revert: the one place CasaPic changes a photo file, and only when asked.
 //!
-//! Save writes the edited picture over the photo (full size, JPEG, the original's camera data
-//! kept) after moving the untouched original into the hidden `.casapicoriginals` folder beside
-//! it, Picasa's pattern. That folder's own `.casapic.ini` keeps the recipe that was saved, so the
-//! edits stay on record. Saving again keeps the first original: the backup is never replaced.
-//! Revert moves the original back, byte for byte, and clears the saved recipe.
+//! Save writes the edited picture over the photo (full size, JPEG, with everything else the
+//! photo holds: `embed.rs`) after keeping the untouched original in the hidden
+//! `.casapicoriginals` folder beside it, Picasa's pattern. That folder's own `.casapic.ini` keeps
+//! the recipe that was saved, so the edits stay on record. Saving again keeps the first original:
+//! it is never replaced. Revert puts the original back. Whether a kept original belongs to the
+//! photo is decided by content, not by name (`store.rs`).
 //!
-//! Order of steps, so a failure at any point leaves a complete photo in place: the edited file is
-//! written to a temporary name first; only then is the original moved (a rename on the same
-//! disk, so its bytes are never rewritten); a failed final rename moves it back.
+//! Order of steps, so a failure at any point leaves a complete photo in place: the new file is
+//! written to a temporary name first; then the original gets its second name in the originals
+//! folder; then the new file takes the photo's name in one step.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail};
 
 use crate::export::{ExportOptions, render_jpeg};
 use crate::recipe::{self, Op};
-use crate::sidecar;
+use crate::sidecar::{self, Entry};
+use crate::store::{self, Kept, Original, Whose, originals_dir};
+use crate::tags::{self, Labels};
 
-pub const ORIGINALS: &str = ".casapicoriginals";
+pub use crate::store::{ORIGINALS, backup_of};
 
 /// JPEG quality of a saved photo (exports let the user choose; Save keeps as much as it can).
 const QUALITY: u8 = 95;
 
-fn originals_dir(folder: &Path) -> PathBuf {
-    folder.join(ORIGINALS)
+/// Changes to photo files wait for each other: each one looks at a photo and its original and
+/// then acts on what it saw.
+static CHANGE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub(crate) fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+    CHANGE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Where the untouched original of `folder/file_name` is kept once it has been saved.
-pub fn backup_of(folder: &Path, file_name: &str) -> PathBuf {
-    originals_dir(folder).join(file_name)
-}
-
-/// Whether the photo has a saved edit that Revert can undo.
+/// Whether the photo has a saved change that Revert can undo. Asked again at every step of an
+/// edit, so the last answer is remembered while neither file has changed.
 pub fn is_saved(folder: &Path, file_name: &str) -> bool {
-    kept_original(folder, file_name).unwrap_or(false)
-}
-
-/// Whether an untouched original is kept for the photo. An error when something else sits at
-/// its place (a folder, an empty file): then neither Save nor Revert would be safe.
-fn kept_original(folder: &Path, file_name: &str) -> Result<bool> {
-    let backup = backup_of(folder, file_name);
-    match std::fs::symlink_metadata(&backup) {
-        Ok(m) if m.is_file() && m.len() > 0 => Ok(true),
-        Ok(_) => bail!("{} is not a usable copy of the original photo; move it away first", backup.display()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e).with_context(|| format!("read {}", backup.display())),
+    type Seen = (PathBuf, [Option<(u64, SystemTime)>; 3]);
+    static LAST: std::sync::Mutex<Option<(Seen, bool)>> = std::sync::Mutex::new(None);
+    if !store::has_backup(folder, file_name).unwrap_or(false) {
+        return false;
     }
+    let photo = folder.join(file_name);
+    let state = |p: &Path| std::fs::metadata(p).ok().and_then(|m| Some((m.len(), m.modified().ok()?)));
+    let seen = (photo.clone(), [state(&photo), state(&backup_of(folder, file_name)), state(&sidecar::path_for(&originals_dir(folder)))]);
+    if let Some((s, answer)) = &*LAST.lock().unwrap_or_else(|e| e.into_inner())
+        && *s == seen
+    {
+        return *answer;
+    }
+    let kept = std::fs::read(&photo).map_err(anyhow::Error::from).and_then(|now| store::look_up(folder, file_name, &now));
+    let answer = kept.is_ok_and(|k| matches!(k.whose, Whose::Own | Whose::Likely));
+    *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some((seen, answer));
+    answer
 }
 
 /// Writes `ops` into the photo itself. The photo's sidecar recipe is cleared (its edits are now
@@ -55,19 +64,44 @@ pub fn save(folder: &Path, file_name: &str, orientation: i64, ops: &[Op]) -> Res
     if ops.is_empty() {
         bail!("nothing to save: the photo has no edits");
     }
+    let _one = one_at_a_time();
+    let photo = checked_path(folder, file_name)?;
     // the notes beside the photo have to be readable before the photo is touched
-    let mut kept = sidecar::read_checked(&originals_dir(folder))?;
     sidecar::read_checked(folder)?;
-    let photo = folder.join(file_name);
+    let now = std::fs::read(&photo).with_context(|| format!("read {}", photo.display()))?;
+    let kept = store::look_up(folder, file_name, &now)?;
     let jpeg = render_jpeg(&photo, orientation, ops, &ExportOptions { max_edge: None, quality: QUALITY })?;
-    let first_save = install(folder, file_name, &jpeg)?;
 
     // the recipe that turns the original into the saved picture
-    let before = if first_save { String::new() } else { kept.remove(file_name).unwrap_or_default().filters };
+    let from_original = kept.untouched || matches!(kept.whose, Whose::Nobody | Whose::Other);
+    let before = if from_original { "" } else { &kept.entry.filters };
     let total = format!("{before}{}", recipe::to_string(ops));
-    sidecar::update(&originals_dir(folder), file_name, |e| e.filters = total)?;
-    sidecar::update(folder, file_name, |e| e.filters.clear())?;
+    let done = put(folder, file_name, &now, &kept, &jpeg, total, &photo)?;
+
+    let inside = tags::read(&jpeg);
+    let notes = sidecar::update(folder, file_name, |e| {
+        e.filters.clear();
+        // tags and caption kept in the notes are in the photo now, unless they did not fit
+        if inside == tags::union(tags::shown(e, &[]), &inside) {
+            tags::put_in_notes(e, &Labels::default());
+        }
+    });
+    if let Err(e) = notes {
+        // with the edits both in the photo and in its notes, they would show twice
+        return Err(match done.undo(folder, file_name, &now, &kept) {
+            Ok(()) => e.context("the photo was not changed"),
+            Err(u) => e.context(format!("the photo was saved, but its notes still list the edits (use Undo All Edits); going back failed too: {u:#}")),
+        });
+    }
+    store::settle(folder, file_name);
     Ok(())
+}
+
+fn checked_path(folder: &Path, file_name: &str) -> Result<PathBuf> {
+    if !crate::paths::is_plain_name(file_name) {
+        bail!("not a file name: {file_name}");
+    }
+    Ok(folder.join(file_name))
 }
 
 /// Renames a file, waiting briefly while another program has it open. Windows refuses to
@@ -88,58 +122,277 @@ pub fn rename_retrying(from: &Path, to: &Path) -> std::io::Result<()> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Times {
+    created: Option<SystemTime>,
+    modified: Option<SystemTime>,
+}
+
+fn times_of(path: &Path) -> Times {
+    let m = std::fs::metadata(path).ok();
+    Times { created: m.as_ref().and_then(|m| m.created().ok()), modified: m.as_ref().and_then(|m| m.modified().ok()) }
+}
+
+/// Writes `bytes` under a temporary name beside the photo, whole and on the disk.
+fn write_beside(folder: &Path, file_name: &str, bytes: &[u8], times: Times) -> Result<PathBuf> {
+    use std::os::windows::fs::FileTimesExt;
+    let tmp = folder.join(format!(".{file_name}.casapic-save"));
+    let written = (|| {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        let mut t = std::fs::FileTimes::new();
+        if let Some(c) = times.created {
+            t = t.set_created(c);
+        }
+        if let Some(m) = times.modified {
+            t = t.set_modified(m);
+        }
+        let _ = f.set_times(t); // some network disks keep no dates
+        f.sync_all()
+    })();
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("write {}", tmp.display()));
+    }
+    Ok(tmp)
+}
+
+/// What `put` did, to undo it.
+struct Done {
+    first: bool,
+    times: Times,
+    older: Option<PathBuf>,
+}
+
+impl Done {
+    /// Puts the photo and its original back as they were before `put`.
+    fn undo(&self, folder: &Path, file_name: &str, before: &[u8], kept: &Kept) -> Result<()> {
+        let photo = folder.join(file_name);
+        if self.first {
+            store::take_place(&backup_of(folder, file_name), &photo)?;
+        } else {
+            let tmp = write_beside(folder, file_name, before, self.times)?;
+            store::take_place(&tmp, &photo)?;
+        }
+        self.undo_store(folder, file_name, kept);
+        Ok(())
+    }
+
+    fn undo_store(&self, folder: &Path, file_name: &str, kept: &Kept) {
+        let dir = originals_dir(folder);
+        match (kept.whose, &self.older) {
+            // the other picture's original never moved: its notes are untouched
+            (Whose::Other, None) => {}
+            (Whose::Other, Some(older)) => {
+                let _ = store::set_entry(folder, file_name, Entry::default());
+                store::move_back(folder, file_name, older, &kept.entry);
+            }
+            _ => {
+                let _ = store::set_entry(folder, file_name, kept.entry.clone());
+            }
+        }
+        store::remove_if_empty(&dir);
+    }
+}
+
+/// Replaces the photo (`now` = its bytes) with `new`, after making sure that its original is
+/// kept and on record with `filters`. The file keeps its creation date, and its modification
+/// date too when that is the only date it has. `dated_as` = the file these come from.
+fn put(folder: &Path, file_name: &str, now: &[u8], kept: &Kept, new: &[u8], filters: String, dated_as: &Path) -> Result<Done> {
+    let photo = checked_path(folder, file_name)?;
+    let mut times = times_of(dated_as);
+    if crate::meta::from_bytes(new).taken.is_some() {
+        times.modified = None;
+    } else if new.len() == now.len() {
+        // programs that compare size and date would otherwise miss the change
+        times.modified = times.modified.map(|t| t + Duration::from_secs(1));
+    }
+    let mut done = Done { first: matches!(kept.whose, Whose::Nobody | Whose::Other), times: times_of(&photo), older: None };
+    let tmp = write_beside(folder, file_name, new, times)?;
+    let backup = backup_of(folder, file_name);
+    let mut kept_now = false;
+    let steps = (|| -> Result<()> {
+        store::make_dir(folder)?;
+        match kept.whose {
+            Whose::Other => done.older = Some(store::move_to_older(folder, file_name)?),
+            Whose::Likely => done.older = Some(store::keep_older(folder, file_name)?),
+            Whose::Own | Whose::Nobody => {}
+        }
+        if done.first {
+            store::keep_as(&photo, &backup).context("the untouched original could not be kept, so the photo was not changed")?;
+            kept_now = true;
+        }
+        store::record(folder, file_name, kept, now, new, filters)?;
+        store::take_place(&tmp, &photo)
+    })();
+    if let Err(e) = steps {
+        let _ = std::fs::remove_file(&tmp);
+        // the photo is still in its place, so the second name just given to it can go
+        if kept_now && std::fs::read(&photo).is_ok_and(|b| b == now) {
+            let _ = std::fs::remove_file(&backup);
+        }
+        done.undo_store(folder, file_name, kept);
+        return Err(e);
+    }
+    Ok(done)
+}
+
 /// Replaces the photo file with `bytes`, keeping the untouched original first (only the first
 /// time: a kept original is never replaced). Returns whether this was the first change.
-/// Used by Save and by Adjust Date and Time.
 pub fn install(folder: &Path, file_name: &str, bytes: &[u8]) -> Result<bool> {
-    if !crate::paths::is_plain_name(file_name) {
-        bail!("not a file name: {file_name}");
-    }
-    let photo = folder.join(file_name);
-    let backup = backup_of(folder, file_name);
-    let first = !kept_original(folder, file_name)?;
-    let tmp = folder.join(format!(".{file_name}.casapic-save"));
-    std::fs::write(&tmp, bytes).with_context(|| format!("write {}", tmp.display()))?;
+    let _one = one_at_a_time();
+    let photo = checked_path(folder, file_name)?;
+    let now = std::fs::read(&photo).with_context(|| format!("read {}", photo.display()))?;
+    replace(folder, file_name, &now, bytes)
+}
 
-    if first {
-        let dir = originals_dir(folder);
-        std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
-        sidecar::set_hidden(&dir, true);
-        if let Err(e) = rename_retrying(&photo, &backup) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e).with_context(|| format!("move the original to {}", backup.display()));
-        }
-    }
-    if let Err(e) = rename_retrying(&tmp, &photo) {
-        if first {
-            let _ = rename_retrying(&backup, &photo);
-        }
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e).with_context(|| format!("replace {}", photo.display()));
-    }
-    Ok(first)
+/// `install` for a caller that holds the lock and made `bytes` from `now`, the photo's bytes.
+/// Used by Adjust Date and Time and for tags and captions.
+pub(crate) fn replace(folder: &Path, file_name: &str, now: &[u8], bytes: &[u8]) -> Result<bool> {
+    let photo = checked_path(folder, file_name)?;
+    let kept = store::look_up(folder, file_name, now)?;
+    let filters = if kept.untouched || kept.whose == Whose::Other { String::new() } else { kept.entry.filters.clone() };
+    let done = put(folder, file_name, now, &kept, bytes, filters, &photo)?;
+    store::settle(folder, file_name);
+    Ok(done.first)
 }
 
 /// Puts the original back (byte for byte) and forgets the saved edits. Returns false when the
 /// photo was never saved. Removes the originals folder once it holds nothing else.
 pub fn revert(folder: &Path, file_name: &str) -> Result<bool> {
-    let photo = folder.join(file_name);
-    let backup = backup_of(folder, file_name);
-    if !kept_original(folder, file_name)? {
+    restore(folder, file_name, false)
+}
+
+/// Revert. With `keep_labels` the photo's present tags and caption go into the original again
+/// (it then stays in the originals folder as well, untouched).
+pub(crate) fn restore(folder: &Path, file_name: &str, keep_labels: bool) -> Result<bool> {
+    let _one = one_at_a_time();
+    let photo = checked_path(folder, file_name)?;
+    if !store::has_backup(folder, file_name)? {
         return Ok(false);
     }
-    sidecar::read_checked(&originals_dir(folder))?;
-    sidecar::read_checked(folder)?;
-    // rename replaces the saved file in one step on the same disk
-    rename_retrying(&backup, &photo).with_context(|| format!("restore {}", photo.display()))?;
-    let dir = originals_dir(folder);
-    sidecar::update(&dir, file_name, |e| e.filters.clear())?;
-    sidecar::update(folder, file_name, |e| e.filters.clear())?;
-    if std::fs::read_dir(&dir).map(|mut d| d.next().is_none()).unwrap_or(false) {
-        sidecar::set_hidden(&dir, false);
-        let _ = std::fs::remove_dir(&dir);
+    let notes = sidecar::take(folder, &mut sidecar::read_checked(folder)?, file_name).unwrap_or_default();
+    let now = match std::fs::read(&photo) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(), // nothing to replace
+        Err(e) => return Err(e).with_context(|| format!("read {}", photo.display())),
+    };
+    let mut kept = store::look_up(folder, file_name, &now)?;
+    let backup = backup_of(folder, file_name);
+    let sure = kept.whose == Whose::Own;
+    if now.is_empty() {
+        kept.whose = Whose::Own;
+    } else if kept.whose == Whose::Other {
+        bail!("the original kept under the name {file_name} belongs to another picture, so nothing was changed; it is still in {}", backup.display());
     }
+    let original = std::fs::read(&backup).with_context(|| format!("read {}", backup.display()))?;
+    match store::original_state(folder, file_name, &kept, &original) {
+        Original::Fine => {}
+        Original::Changed if now.is_empty() => {}
+        Original::Changed => kept.whose = Whose::Likely, // a copy of the photo is kept
+        Original::Broken => {
+            bail!("the kept original cannot be opened, so nothing was changed; it is in {}", backup.display())
+        }
+    }
+
+    let mut to_notes = None;
+    if keep_labels {
+        let mut labels = tags::shown(&notes, &now);
+        if !sure || kept.labels_in_doubt() {
+            // what the photo lacks may have been left out by a program, not by the user
+            labels = tags::union(labels, &tags::read(&original));
+        }
+        if !crate::embed::is_jpeg(&original) {
+            to_notes = Some(labels);
+        } else if labels != tags::read(&original) {
+            match tags::write(&original, &labels) {
+                Ok(new) => {
+                    put(folder, file_name, &now, &kept, &new, String::new(), &backup)?;
+                    store::settle(folder, file_name);
+                    clear_notes(folder, file_name, true)?;
+                    return Ok(true);
+                }
+                Err(_) => to_notes = Some(labels),
+            }
+        }
+    }
+
+    // before the photo is replaced, since it may be the only one that has them
+    if let Some(l) = to_notes.filter(|l| *l != tags::shown(&notes, &original)) {
+        sidecar::update(folder, file_name, |e| tags::put_in_notes(e, &l))?;
+    }
+    if kept.untouched {
+        // the photo is the original already
+        std::fs::remove_file(&backup).with_context(|| format!("remove {}", backup.display()))?;
+    } else {
+        if kept.whose == Whose::Likely {
+            store::keep_older(folder, file_name)?;
+        }
+        // rename replaces the saved file in one step on the same disk
+        store::take_place(&backup, &photo)?;
+    }
+    let dir = originals_dir(folder);
+    let forgotten = store::set_entry(folder, file_name, Entry::default());
+    clear_notes(folder, file_name, false)?;
+    forgotten.context("the original is back, but the notes about it could not be removed")?;
+    store::remove_if_empty(&dir);
     Ok(true)
+}
+
+fn clear_notes(folder: &Path, file_name: &str, labels: bool) -> Result<()> {
+    sidecar::update(folder, file_name, |e| {
+        e.filters.clear();
+        if labels {
+            tags::put_in_notes(e, &Labels::default());
+        }
+    })
+    .context("the original is back, but the photo's notes could not be written")?;
+    Ok(())
+}
+
+/// Save As: writes a picture to the file the user chose. A file already there is replaced only
+/// after it, its own original and its notes have been put into the originals folder.
+pub fn write_as(target: &Path, bytes: &[u8]) -> Result<()> {
+    let _one = one_at_a_time();
+    let folder = target.parent().context("no folder")?;
+    let name = target.file_name().context("no file name")?.to_string_lossy().to_string();
+    let there = match std::fs::symlink_metadata(target) {
+        Ok(m) if m.is_file() => true,
+        Ok(_) => bail!("{} is not a file", target.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e).with_context(|| format!("read {}", target.display())),
+    };
+    let tmp = write_beside(folder, &name, bytes, Times { created: None, modified: None })?;
+    let mut aside = None;
+    let mut original = None;
+    let steps = (|| -> Result<()> {
+        if there {
+            store::keep_older(folder, &name)?;
+            if store::has_backup(folder, &name)? {
+                let now = std::fs::read(target).with_context(|| format!("read {}", target.display()))?;
+                let kept = store::look_up(folder, &name, &now)?;
+                original = Some((store::move_to_older(folder, &name)?, kept.entry));
+            }
+        }
+        // the old picture's edits and tags are not about the new one
+        aside = sidecar::set_aside(folder, &name)?;
+        store::take_place(&tmp, target)
+    })();
+    if let Err(e) = steps {
+        let _ = std::fs::remove_file(&tmp);
+        if let Some(key) = aside {
+            let _ = sidecar::update_all(folder, |m| {
+                if let Some(n) = m.remove(&key) {
+                    m.insert(name.clone(), n);
+                }
+            });
+        }
+        if let Some((older, entry)) = original {
+            store::move_back(folder, &name, &older, &entry);
+        }
+        return Err(e);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

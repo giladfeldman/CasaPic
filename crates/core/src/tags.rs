@@ -12,8 +12,8 @@ use anyhow::{Context, Result, bail};
 
 use crate::sidecar;
 
-const XMP_SIG: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
-const PS_SIG: &[u8] = b"Photoshop 3.0\0";
+pub(crate) const XMP_SIG: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
+pub(crate) const PS_SIG: &[u8] = b"Photoshop 3.0\0";
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Labels {
@@ -31,13 +31,17 @@ fn segments(file: &[u8]) -> Option<Segments<'_>> {
 }
 
 /// `lenient`: the buffer may be only the start of the file; return the segments that fit.
-fn walk(file: &[u8], lenient: bool) -> Option<Segments<'_>> {
+pub(crate) fn walk(file: &[u8], lenient: bool) -> Option<Segments<'_>> {
     if !file.starts_with(&[0xFF, 0xD8]) {
         return None;
     }
     let mut out = Vec::new();
     let mut i = 2;
     loop {
+        // extra FF bytes may stand before a marker
+        while file.get(i) == Some(&0xFF) && file.get(i + 1) == Some(&0xFF) {
+            i += 1;
+        }
         if i + 4 > file.len() || file[i] != 0xFF {
             return if lenient { Some((out, file.len())) } else { None };
         }
@@ -54,6 +58,11 @@ fn walk(file: &[u8], lenient: bool) -> Option<Segments<'_>> {
     }
 }
 
+/// The picture data of a JPEG: it stays the same when only tags, dates or other text change.
+pub(crate) fn picture_data(file: &[u8]) -> Option<&[u8]> {
+    segments(file).map(|(_, at)| &file[at..])
+}
+
 // ---------- reading ----------
 
 /// Tags and caption from a JPEG file, or from just its first part (what the scanner reads).
@@ -62,12 +71,11 @@ pub fn read(file: &[u8]) -> Labels {
     let mut l = Labels::default();
     // XMP first (what Picasa and most programs read), IPTC when XMP has nothing
     if let Some(x) = segs.iter().find(|(m, p)| *m == 0xE1 && p.starts_with(XMP_SIG)) {
-        let text = String::from_utf8_lossy(&x.1[XMP_SIG.len()..]).to_string();
-        l.tags = xmp_list(&text, "dc:subject");
-        l.caption = xmp_list(&text, "dc:description").into_iter().next().unwrap_or_default();
+        l = in_xmp(&String::from_utf8_lossy(&x.1[XMP_SIG.len()..]));
     }
     if l.tags.is_empty() || l.caption.is_empty() {
-        let records = segs.iter().find(|(m, p)| *m == 0xED && p.starts_with(PS_SIG)).and_then(|p| iptc_block(p.1)).map(iptc_records).unwrap_or_default();
+        let ps = joined_ps(&segs).unwrap_or_default();
+        let records = iptc_block(&ps).map(iptc_records).unwrap_or_default();
         let utf8 = records.iter().any(|(r, d, v)| *r == 1 && *d == 90 && v.as_slice() == b"\x1b%G");
         let s = |v: &[u8]| if utf8 { String::from_utf8_lossy(v).to_string() } else { v.iter().map(|&b| b as char).collect() };
         if l.tags.is_empty() {
@@ -79,6 +87,24 @@ pub fn read(file: &[u8]) -> Labels {
     }
     l.tags.retain(|t| !t.trim().is_empty());
     l
+}
+
+/// Tags and caption of an XMP packet.
+pub(crate) fn in_xmp(text: &str) -> Labels {
+    Labels { tags: xmp_list(text, "dc:subject"), caption: xmp_list(text, "dc:description").into_iter().next().unwrap_or_default() }
+}
+
+/// Both: every tag of either (capitals ignored), and the first caption there is.
+pub(crate) fn union(mut a: Labels, b: &Labels) -> Labels {
+    for t in &b.tags {
+        if !a.tags.iter().any(|x| x.to_lowercase() == t.to_lowercase()) {
+            a.tags.push(t.clone());
+        }
+    }
+    if a.caption.is_empty() {
+        a.caption = b.caption.clone();
+    }
+    a
 }
 
 /// The `rdf:li` values inside `<prop>…</prop>`.
@@ -105,6 +131,47 @@ fn escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
+/// The file's Photoshop data as one payload. Data longer than a segment holds goes on in the
+/// next one.
+fn joined_ps(segs: &[(u8, &[u8])]) -> Option<Vec<u8>> {
+    let mut out: Option<Vec<u8>> = None;
+    for (_, p) in segs.iter().filter(|(m, p)| *m == 0xED && p.starts_with(PS_SIG)) {
+        out.get_or_insert_with(|| PS_SIG.to_vec()).extend_from_slice(&p[PS_SIG.len()..]);
+    }
+    out
+}
+
+/// Photoshop data (without its signature) as APP13 payloads, as many as it takes.
+pub(crate) fn photoshop_segments(data: &[u8]) -> Vec<Vec<u8>> {
+    data.chunks(0xFFFF - 2 - PS_SIG.len()).map(|c| [PS_SIG, c].concat()).collect()
+}
+
+/// An APP13 payload without the small previews (0x0409, 0x040C) of the unedited picture. One
+/// that does not hold whole resources is returned as it is.
+pub(crate) fn without_previews(ps: &[u8]) -> Vec<u8> {
+    let res = resources(ps);
+    let whole = PS_SIG.len() + res.iter().map(|(_, n, d)| 10 + n.len() + d.len() + (d.len() & 1)).sum::<usize>() >= ps.len();
+    if !whole || !res.iter().any(|r| matches!(r.0, 0x0409 | 0x040C)) {
+        return ps.to_vec();
+    }
+    let mut out = PS_SIG.to_vec();
+    for (id, name, data) in res.iter().filter(|r| !matches!(r.0, 0x0409 | 0x040C)) {
+        push_resource(&mut out, *id, name, data);
+    }
+    out
+}
+
+fn push_resource(ps: &mut Vec<u8>, id: u16, name: &[u8], data: &[u8]) {
+    ps.extend_from_slice(b"8BIM");
+    ps.extend_from_slice(&id.to_be_bytes());
+    ps.extend_from_slice(name);
+    ps.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    ps.extend_from_slice(data);
+    if data.len() & 1 == 1 {
+        ps.push(0);
+    }
+}
+
 /// The IPTC data inside a Photoshop APP13 payload (resource 0x0404).
 fn iptc_block(ps: &[u8]) -> Option<&[u8]> {
     resources(ps).into_iter().find(|r| r.0 == 0x0404).map(|r| r.2)
@@ -118,14 +185,14 @@ fn resources(ps: &[u8]) -> Vec<(u16, &[u8], &[u8])> {
         let id = u16::from_be_bytes([ps[i + 4], ps[i + 5]]);
         let nlen = ps[i + 6] as usize;
         let name_total = (1 + nlen).div_ceil(2) * 2;
-        let name = &ps[i + 6..i + 6 + name_total];
+        let Some(name) = ps.get(i + 6..i + 6 + name_total) else { break };
         let at = i + 6 + name_total;
         if at + 4 > ps.len() {
             break;
         }
         let size = u32::from_be_bytes([ps[at], ps[at + 1], ps[at + 2], ps[at + 3]]) as usize;
         let data_at = at + 4;
-        if data_at + size > ps.len() {
+        if size > ps.len() - data_at {
             break;
         }
         out.push((id, name, &ps[data_at..data_at + size]));
@@ -248,27 +315,17 @@ fn edit_ps(old: Option<&[u8]>, l: &Labels) -> Vec<u8> {
     }
     let mut ps = PS_SIG.to_vec();
     let mut wrote_iptc = false;
-    let push_res = |ps: &mut Vec<u8>, id: u16, name: &[u8], data: &[u8]| {
-        ps.extend_from_slice(b"8BIM");
-        ps.extend_from_slice(&id.to_be_bytes());
-        ps.extend_from_slice(name);
-        ps.extend_from_slice(&(data.len() as u32).to_be_bytes());
-        ps.extend_from_slice(data);
-        if data.len() & 1 == 1 {
-            ps.push(0);
-        }
-    };
     for (id, name, data) in &res {
         if *id == 0x0404 {
-            push_res(&mut ps, 0x0404, name, &iptc);
+            push_resource(&mut ps, 0x0404, name, &iptc);
             wrote_iptc = true;
         } else if *id != 0x0425 {
             // 0x0425 is a checksum of the old IPTC; it would now be wrong, so it is dropped
-            push_res(&mut ps, *id, name, data);
+            push_resource(&mut ps, *id, name, data);
         }
     }
     if !wrote_iptc {
-        push_res(&mut ps, 0x0404, &[0, 0], &iptc);
+        push_resource(&mut ps, 0x0404, &[0, 0], &iptc);
     }
     ps
 }
@@ -284,8 +341,7 @@ pub fn write(file: &[u8], l: &Labels) -> Result<Vec<u8>> {
         },
         None => new_xmp(l),
     };
-    let old_ps = segs.iter().find(|(m, p)| *m == 0xED && p.starts_with(PS_SIG)).map(|s| s.1);
-    let ps = edit_ps(old_ps, l);
+    let ps = edit_ps(joined_ps(&segs).as_deref(), l);
 
     let mut out = vec![0xFF, 0xD8];
     let mut xmp_done = false;
@@ -300,7 +356,9 @@ pub fn write(file: &[u8], l: &Labels) -> Result<Vec<u8>> {
             *xmp_done = true;
         }
         if !*ps_done {
-            out.extend(segment(0xED, &ps)?);
+            for p in photoshop_segments(&ps[PS_SIG.len()..]) {
+                out.extend(segment(0xED, &p)?);
+            }
             *ps_done = true;
         }
         Ok(())
@@ -338,22 +396,46 @@ pub fn clean(tags: &mut Vec<String>) {
 /// sidecar (`keywords=` comma-separated and `caption=`, as Picasa's `.picasa.ini` does).
 pub fn of_file(folder: &Path, name: &str) -> Result<Labels> {
     let bytes = std::fs::read(folder.join(name)).with_context(|| format!("read {name}"))?;
-    if segments(&bytes).is_some() {
-        return Ok(read(&bytes));
-    }
-    let e = sidecar::read(folder).remove(name).unwrap_or_default();
-    let mut tags: Vec<String> = e.get("keywords").split(',').map(String::from).collect();
+    Ok(shown(&sidecar::notes_of(folder, name), &bytes))
+}
+
+/// The tags and caption CasaPic shows for a photo: what its notes in the sidecar say, and what
+/// a JPEG holds inside where they say nothing (the same rule as the index).
+pub(crate) fn shown(notes: &sidecar::Entry, file: &[u8]) -> Labels {
+    let mut l = read(file);
+    let mut tags: Vec<String> = notes.get("keywords").split(',').map(String::from).collect();
     clean(&mut tags);
-    Ok(Labels { tags, caption: e.get("caption").to_string() })
+    if !tags.is_empty() {
+        l.tags = tags;
+    }
+    if !notes.get("caption").is_empty() {
+        l.caption = notes.get("caption").to_string();
+    }
+    l
+}
+
+/// Puts tags and caption into the sidecar lines (none: the lines go). A comma separates tags
+/// there, so one inside a tag becomes a space.
+pub(crate) fn put_in_notes(notes: &mut sidecar::Entry, l: &Labels) {
+    let mut tags: Vec<String> = l.tags.iter().map(|t| t.replace(',', " ")).collect();
+    clean(&mut tags);
+    notes.set("keywords", &tags.join(","));
+    notes.set("caption", &l.caption);
+}
+
+pub(crate) fn has_notes(notes: &sidecar::Entry) -> bool {
+    !notes.get("keywords").is_empty() || !notes.get("caption").is_empty()
 }
 
 /// Changes a photo's tags and caption. A JPEG gets them written inside (the untouched original
 /// is kept the first time, as with Save); other files keep them in the sidecar. Returns
 /// whether anything changed.
 pub fn change(folder: &Path, name: &str, f: impl FnOnce(&mut Labels)) -> Result<bool> {
+    let _one = crate::save::one_at_a_time();
     let bytes = std::fs::read(folder.join(name)).with_context(|| format!("read {name}"))?;
+    let notes = sidecar::read_checked(folder)?.remove(name).unwrap_or_default();
+    let before = shown(&notes, &bytes);
     if segments(&bytes).is_some() {
-        let before = read(&bytes);
         let mut l = before.clone();
         f(&mut l);
         clean(&mut l.tags);
@@ -361,10 +443,14 @@ pub fn change(folder: &Path, name: &str, f: impl FnOnce(&mut Labels)) -> Result<
         if l == before {
             return Ok(false);
         }
-        crate::save::install(folder, name, &write(&bytes, &l)?)?;
+        crate::save::replace(folder, name, &bytes, &write(&bytes, &l)?)?;
+        if has_notes(&notes) {
+            // they are in the photo now, and older ones in the sidecar would hide them
+            sidecar::update(folder, name, |e| put_in_notes(e, &Labels::default()))
+                .context("the photo has its new tags and caption, but the older ones beside it could not be removed")?;
+        }
         return Ok(true);
     }
-    let before = of_file(folder, name)?;
     let mut l = before.clone();
     f(&mut l);
     // a comma separates tags in the sidecar line, so one inside a tag becomes a space
@@ -374,10 +460,7 @@ pub fn change(folder: &Path, name: &str, f: impl FnOnce(&mut Labels)) -> Result<
     if l == before {
         return Ok(false);
     }
-    sidecar::update(folder, name, |e| {
-        e.set("keywords", &l.tags.join(","));
-        e.set("caption", &l.caption);
-    })?;
+    sidecar::update(folder, name, |e| put_in_notes(e, &l))?;
     Ok(true)
 }
 
@@ -385,12 +468,7 @@ pub fn change(folder: &Path, name: &str, f: impl FnOnce(&mut Labels)) -> Result<
 /// tags and caption into it again, so Revert undoes edits and date changes but keeps the
 /// labels (as Picasa, which keeps them apart from the edits).
 pub fn revert_keeping_labels(folder: &Path, name: &str) -> Result<bool> {
-    let labels = of_file(folder, name)?;
-    if !crate::save::revert(folder, name)? {
-        return Ok(false);
-    }
-    change(folder, name, |l| *l = labels)?;
-    Ok(true)
+    crate::save::restore(folder, name, true)
 }
 
 #[cfg(test)]
